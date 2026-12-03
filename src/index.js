@@ -165,7 +165,8 @@ async function collectDomSources(page, record) {
   }
 }
 
-async function extract(env, targetUrl, referer) {
+async function extract(env, targetUrl, referer, emit = () => {}) {
+  const log = (type, message, detail) => { try { emit({ type, message, detail: detail || null, at: new Date().toISOString() }); } catch (e) {} };
   const found = new Map();
   const sample = [];
   const errors = [];
@@ -175,6 +176,7 @@ async function extract(env, targetUrl, referer) {
   let title = "";
   let finalUrl = targetUrl;
   let browser = null;
+  let observedRequests = 0;
 
   function record(url, via, extra) {
     if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
@@ -200,6 +202,10 @@ async function extract(env, targetUrl, referer) {
         if (req.resourceType() === "media" || MEDIA_EXT_RE.test(pathOf(url))) {
           record(url, "request");
         }
+        if (observedRequests < 60 && ["document", "script", "xhr", "fetch", "media"].includes(req.resourceType())) {
+          observedRequests++;
+          log("request", req.resourceType() + " request", { url: url.slice(0, 260) });
+        }
       } catch (e) {}
     });
     page.on("response", (res) => {
@@ -208,6 +214,7 @@ async function extract(env, targetUrl, referer) {
         const ct = (res.headers()["content-type"] || "").split(";")[0].trim();
         if (MEDIA_CT_RE.test(ct) || MEDIA_EXT_RE.test(pathOf(url))) {
           record(url, "response", { contentType: ct, status: res.status() });
+          log("response", "Media-like response received", { status: res.status(), contentType: ct, url: url.slice(0, 260) });
         }
       } catch (e) {}
     });
@@ -222,7 +229,9 @@ async function extract(env, targetUrl, referer) {
   }
 
   try {
+    log("starting", "Starting Cloudflare Playwright browser");
     browser = await launch(env.BROWSER);
+    log("browser", "Browser launched");
     const context = await browser.newContext({
       userAgent: UA,
       viewport: { width: 1280, height: 720 },
@@ -231,6 +240,7 @@ async function extract(env, targetUrl, referer) {
 
     const page = await context.newPage();
     attach(page);
+    log("page", "New browser page created");
 
     context.on("page", (popup) => {
       // Popups are almost always ads; close any page that is not the main one.
@@ -241,13 +251,18 @@ async function extract(env, targetUrl, referer) {
     try {
       const gotoOpts = { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS };
       if (referer) gotoOpts.referer = referer;
+      log("navigation", "Opening target website", { url: targetUrl });
       const resp = await page.goto(targetUrl, gotoOpts);
       mainStatus = resp ? resp.status() : null;
+      log("loaded", "Navigation completed", { status: mainStatus, url: page.url() });
     } catch (e) {
-      errors.push("navigation: " + String(e && e.message ? e.message : e).slice(0, 300));
+      const message = String(e && e.message ? e.message : e).slice(0, 300);
+      errors.push("navigation: " + message);
+      log("error", "Navigation error: " + message);
     }
 
     // Let JS redirects and late scripts settle briefly.
+    log("network", "Waiting briefly for page scripts and network activity");
     try {
       await page.waitForLoadState("networkidle", { timeout: 4000 });
     } catch (e) {}
@@ -259,6 +274,7 @@ async function extract(env, targetUrl, referer) {
     while (Date.now() - start < MAX_WAIT_MS) {
       if (tick % 2 === 0) {
         try {
+          if (tick === 0) log("player", "Checking for video/audio elements and play controls");
           await tryPlay(page);
         } catch (e) {}
       }
@@ -270,8 +286,10 @@ async function extract(env, targetUrl, referer) {
         } catch (e) {}
       }
       if (found.size !== lastCount) {
+        const newlyFound = found.size - lastCount;
         lastCount = found.size;
         lastFoundAt = Date.now();
+        log("detected", `Detected ${newlyFound} new media URL(s)`, { total: found.size });
       }
       if (found.size > 0 && Date.now() - lastFoundAt >= SETTLE_MS) break;
     }
@@ -291,6 +309,7 @@ async function extract(env, targetUrl, referer) {
       frameUrls = page.frames().map((f) => f.url()).filter((u) => u && u !== "about:blank").slice(0, 15);
     } catch (e) {}
 
+    log("collect", "Collecting final DOM media sources and frame details");
     const media = Array.from(found.keys()).sort((a, b) => rank(a) - rank(b));
     const result = {
       ok: media.length > 0,
@@ -322,6 +341,7 @@ async function extract(env, targetUrl, referer) {
       debug.errors = errors;
     }
     result.debug = debug;
+    log("complete", media.length ? `Extraction finished: ${media.length} media URL(s) found` : "Extraction finished: no media URL found", { result });
     return result;
   } finally {
     if (browser) {
@@ -435,21 +455,32 @@ const HTML = [
   "b.addEventListener('click',function(){",
   "  var val=u.value.trim();",
   "  if(!val){o.textContent='Enter a URL first.';return;}",
-  "  b.disabled=true;o.textContent='Working (can take up to ~40s)...';links.textContent='';",
   "  var payload={url:val};",
   "  if(ref.value.trim()) payload.referer=ref.value.trim();",
-  "  fetch('/extract',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})",
-  "    .then(function(r){return r.text();})",
-  "    .then(function(t){",
-  "      o.textContent=t;",
-  "      try{var j=JSON.parse(t);if(j&&j.media_urls&&j.media_urls.length) renderLinks(j.media_urls);}catch(e){}",
-  "    })",
-  "    .catch(function(e){o.textContent='Request failed: '+e;})",
-  "    .then(function(){b.disabled=false;});",
+  "  var monitor=window.open('/monitor','_blank');",
+  "  if(monitor){monitor.addEventListener('load',function(){monitor.postMessage({type:'PLAYER_EXTRACT',payload:payload},location.origin);});} else {o.textContent='Popup blocked. Allow popups for this site, then click Extract again.';return;}",
+  "  b.disabled=true;o.textContent='Live extraction running in the new monitor tab...';links.textContent='';",
+  "  var onResult=function(e){if(e.origin!==location.origin||!e.data||e.data.type!=='PLAYER_RESULT')return;window.removeEventListener('message',onResult);o.textContent=JSON.stringify(e.data.result,null,2);if(e.data.result&&e.data.result.media_urls)renderLinks(e.data.result.media_urls);b.disabled=false;};",
+  "  window.addEventListener('message',onResult);",
   "});",
   "</script>",
   "</body></html>",
 ].join("\n");
+
+const MONITOR_HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live Playwright Monitor</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0c1018;color:#e8edf5;font:14px/1.5 system-ui, sans-serif;padding:22px}main{max-width:1000px;margin:auto}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:22px;margin:0}.pill{border:1px solid #354155;border-radius:99px;padding:4px 10px;color:#aab8cc}.url{color:#9fb4d2;overflow-wrap:anywhere;margin:12px 0 18px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.stat,.panel{background:#141c29;border:1px solid #263449;border-radius:12px;padding:14px}.stat b{display:block;font-size:22px}.panel{margin-top:14px}.panel h2{font-size:15px;margin:0 0 10px}.log{height:48vh;overflow:auto;font:12px/1.55 ui-monospace,monospace}.entry{padding:8px 0;border-bottom:1px solid #253044;overflow-wrap:anywhere}.time{color:#8294ad;margin-right:8px}.tag{color:#ffb15e;font-weight:700}.detail{color:#9fb4d2;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}.media{overflow-wrap:anywhere;padding:8px 0;border-bottom:1px solid #253044}.muted{color:#93a1b5}button{background:#f6821f;color:white;border:0;border-radius:8px;padding:9px 13px;cursor:pointer}@media(max-width:650px){.grid{grid-template-columns:1fr}}
+</style></head><body><main><div class="top"><h1>Live Playwright Monitor</h1><span id="status" class="pill">Waiting for player…</span></div><div id="target" class="url">Waiting for URL from the player tab.</div><div class="grid"><div class="stat"><span class="muted">Media URLs</span><b id="count">0</b></div><div class="stat"><span class="muted">HTTP status</span><b id="http">—</b></div><div class="stat"><span class="muted">Events</span><b id="events">0</b></div></div><section class="panel"><h2>Live activity</h2><div id="logs" class="log"><div class="muted">This tab will show browser launch, navigation, player checks and media detection events.</div></div></section><section class="panel"><h2>Detected media</h2><div id="media" class="muted">No media detected yet.</div></section><section class="panel"><h2>Final debug details</h2><pre id="debug" class="muted">Waiting…</pre></section></main>
+<script>
+const $=id=>document.getElementById(id);let started=false,evCount=0,mediaSet=new Set();
+function addLog(e){evCount++;$('events').textContent=evCount;const row=document.createElement('div');row.className='entry';const tm=document.createElement('span');tm.className='time';tm.textContent=new Date(e.at||Date.now()).toLocaleTimeString();const tag=document.createElement('span');tag.className='tag';tag.textContent='['+(e.type||'event')+'] ';const msg=document.createElement('span');msg.textContent=e.message||'';row.append(tm,tag,msg);if(e.detail){const d=document.createElement('div');d.className='detail';d.textContent=JSON.stringify(e.detail,null,2);row.appendChild(d)}$('logs').appendChild(row);$('logs').scrollTop=$('logs').scrollHeight}
+function showResult(r){if(r&&r.media_urls){r.media_urls.forEach(u=>mediaSet.add(u));$('count').textContent=mediaSet.size;$('media').textContent='';r.media_urls.forEach(u=>{const d=document.createElement('div');d.className='media';d.textContent=u;$('media').appendChild(d)})}if(r&&r.debug){$('http').textContent=r.debug.status||'—';$('debug').textContent=JSON.stringify(r.debug,null,2)}}
+async function run(payload){if(started)return;started=true;$('target').textContent=payload.url;$('status').textContent='Connecting…';addLog({type:'client',message:'Monitor received URL from the player tab'});try{const response=await fetch('/extract/live',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});if(!response.ok||!response.body){throw new Error('Monitor request failed: HTTP '+response.status)}$('status').textContent='Playwright running';const reader=response.body.getReader();const decoder=new TextDecoder();let buf='';while(true){const {value,done}=await reader.read();if(done)break;buf+=decoder.decode(value,{stream:true});let lines=buf.split('\n');buf=lines.pop();for(const line of lines){if(!line.startsWith('data:'))continue;try{const event=JSON.parse(line.slice(5).trim());if(event.type==='result'){showResult(event.result);$('status').textContent=event.result.ok?'Completed · media found':'Completed · no media';if(window.opener)window.opener.postMessage({type:'PLAYER_RESULT',result:event.result},location.origin);}else if(event.type==='fatal'){$('status').textContent='Failed';addLog(event)}else addLog(event)}catch(e){}}}if($('status').textContent==='Playwright running')$('status').textContent='Connection ended';}catch(e){$('status').textContent='Error';addLog({type:'error',message:String(e)})}}
+window.addEventListener('message',e=>{if(e.origin!==location.origin)return;if(e.data&&e.data.type==='PLAYER_EXTRACT')run(e.data.payload)});
+// Also allow opening this page directly with a URL query for manual diagnostics.
+const q=new URLSearchParams(location.search);if(q.get('url'))run({url:q.get('url'),referer:q.get('referer')||undefined});
+</script></body></html>`;
 
 export default {
   async fetch(request, env) {
@@ -466,10 +497,40 @@ export default {
       });
     }
 
+    if (request.method === "GET" && url.pathname === "/monitor") {
+      return new Response(MONITOR_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    }
+
     if (request.method === "GET" && url.pathname === "/") {
       return new Response(HTML, {
         headers: { "content-type": "text/html; charset=utf-8" },
       });
+    }
+
+    if (request.method === "POST" && url.pathname === "/extract/live") {
+      let body;
+      try { body = await request.json(); } catch (e) { return json({ ok: false, error: "Body must be JSON." }, 400); }
+      const target = parseTarget(body && body.url);
+      if (!target) return json({ ok: false, error: "Invalid or disallowed URL. Use a public http(s) URL." }, 400);
+      let referer;
+      if (body && body.referer) { referer = parseTarget(body.referer); if (!referer) return json({ ok: false, error: "Invalid referer URL." }, 400); }
+      if (!env.BROWSER) return json({ ok: false, error: "BROWSER binding is missing in wrangler.toml." }, 500);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          const send = (event) => { try { controller.enqueue(encoder.encode("data: " + JSON.stringify(event) + "\n\n")); } catch (e) {} };
+          (async () => {
+            try {
+              const result = await extract(env, target, referer, send);
+              send({ type: "result", result, at: new Date().toISOString() });
+            } catch (e) {
+              send({ type: "fatal", message: String(e && e.message ? e.message : e).slice(0, 500), at: new Date().toISOString() });
+            } finally { try { controller.close(); } catch (e) {} }
+          })();
+        },
+        cancel() {}
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", "x-content-type-options": "nosniff" } });
     }
 
     if (request.method === "POST" && url.pathname === "/extract") {
