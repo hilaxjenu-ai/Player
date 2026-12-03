@@ -165,7 +165,7 @@ async function collectDomSources(page, record) {
   }
 }
 
-async function extract(env, targetUrl, referer) {
+async function extract(env, targetUrl, referer, onLiveView) {
   const found = new Map();
   const sample = [];
   const errors = [];
@@ -222,7 +222,7 @@ async function extract(env, targetUrl, referer) {
   }
 
   try {
-    browser = await launch(env.BROWSER);
+    browser = await launch(env.BROWSER, { keep_alive: 600000 });
     const context = await browser.newContext({
       userAgent: UA,
       viewport: { width: 1280, height: 720 },
@@ -231,6 +231,21 @@ async function extract(env, targetUrl, referer) {
 
     const page = await context.newPage();
     attach(page);
+
+    // Create a Cloudflare Browser Run Live View URL for this exact Playwright page.
+    // The viewer connects to the same remote tab that performs extraction.
+    try {
+      const cdp = await context.newCDPSession(page);
+      const liveView = await cdp.send("Cloudflare.getLiveView", {
+        mode: "tab",
+        expiresInMs: 3600000,
+      });
+      if (liveView && liveView.devtoolsFrontendUrl && onLiveView) {
+        onLiveView(liveView.devtoolsFrontendUrl);
+      }
+    } catch (e) {
+      if (onLiveView) onLiveView(null, String(e && e.message ? e.message : e));
+    }
 
     context.on("page", (popup) => {
       // Popups are almost always ads; close any page that is not the main one.
@@ -324,11 +339,8 @@ async function extract(env, targetUrl, referer) {
     result.debug = debug;
     return result;
   } finally {
-    if (browser) {
-      try {
-        await browser.close();
-      } catch (e) {}
-    }
+    // Keep the remote session alive so the Live View remains usable after
+    // extraction finishes. Browser Run closes it after the 10-minute idle timeout.
   }
 }
 
@@ -351,12 +363,14 @@ const HTML = [
   "video{width:100%;background:#000;border-radius:8px;max-height:60vh}",
   ".row{margin:6px 0;word-break:break-all;font-size:13px}",
   "#perr{color:#ff8a8a;font-size:13px;margin-top:6px;min-height:16px}",
+  "#live{margin:10px 0;padding:10px;background:#1c1c1c;border-radius:8px;font-size:13px}",
+  "#live a{color:#8ab4ff}",
   "</style></head><body>",
   "<h1>Stream Extractor</h1>",
   "<input id='u' type='url' placeholder='https://example.com/video-page' autocomplete='off'>",
   "<input id='ref' type='url' placeholder='Optional referer (parent page URL)' autocomplete='off'>",
-  "<button id='b' class='full'>Extract + Open Website Tab</button>",
-  "<div style='font-size:12px;color:#aaa;margin:6px 0 12px'>Opens your website in a visible browser tab and runs extraction in the Cloudflare Playwright backend separately.</div>",
+  "<button id='b' class='full'>Extract + Watch Live Browser</button>",
+  "<div id='live'></div>",
   "<div id='links'></div>",
   "<pre id='o'>Ready.</pre>",
   "<h2>Player / stream tester</h2>",
@@ -370,6 +384,7 @@ const HTML = [
   "var u=document.getElementById('u');",
   "var ref=document.getElementById('ref');",
   "var links=document.getElementById('links');",
+  "var live=document.getElementById('live');",
   "var su=document.getElementById('su');",
   "var pb=document.getElementById('pb');",
   "var v=document.getElementById('v');",
@@ -436,23 +451,19 @@ const HTML = [
   "b.addEventListener('click',function(){",
   "  var val=u.value.trim();",
   "  if(!val){o.textContent='Enter a URL first.';return;}",
-  "  if(!/^https?:\\/\\//i.test(val)) val='https://'+val;",
-  "  try{new URL(val);}catch(e){o.textContent='Please enter a valid website URL.';return;}",
-  "  // Open the exact user-entered website immediately from the click handler,",
-  "  // so the browser does not block the popup. This is a visible companion tab;",
-  "  // Cloudflare Playwright still runs in its separate remote browser session.",
-  "  var previewTab=window.open(val,'_blank');",
-  "  if(!previewTab){o.textContent='Popup blocked. Allow popups for this site and click Extract again.';return;}",
-  "  b.disabled=true;o.textContent='Website opened in a new tab. Cloudflare Playwright extraction is running separately...';links.textContent='';",
+  "  // Open a placeholder synchronously from the click so popup blockers allow the Live View tab.",
+  "  var liveWin=window.open('about:blank','_blank');",
+  "  b.disabled=true;o.textContent='Starting remote browser and extraction...';links.textContent='';live.textContent='Connecting to the actual Cloudflare Playwright browser...';",
   "  var payload={url:val};",
   "  if(ref.value.trim()) payload.referer=ref.value.trim();",
   "  fetch('/extract',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})",
-  "    .then(function(r){return r.text().then(function(t){if(!r.ok) throw new Error(t);return t;});})",
-  "    .then(function(t){",
-  "      o.textContent=t;",
-  "      try{var j=JSON.parse(t);if(j&&j.media_urls&&j.media_urls.length) renderLinks(j.media_urls);}catch(e){}",
-  "    })",
-  "    .catch(function(e){o.textContent='Extraction request failed: '+e;})",
+  "    .then(function(r){if(!r.ok) throw new Error('HTTP '+r.status); if(!r.body) throw new Error('Streaming response is not supported by this browser.'); var reader=r.body.getReader(); var decoder=new TextDecoder(); var buffer='';",
+  "      function pump(){return reader.read().then(function(part){buffer+=decoder.decode(part.value||new Uint8Array(),{stream:!part.done}); var lines=buffer.split('\\n'); buffer=lines.pop(); lines.forEach(function(line){if(!line.trim())return; var msg; try{msg=JSON.parse(line);}catch(e){return;}",
+  "        if(msg.type==='live_view'&&msg.url){live.innerHTML='Live remote browser: <a href=\"'+msg.url+'\" target=\"_blank\" rel=\"noopener\">Open actual Playwright session</a>'; if(liveWin&&!liveWin.closed){liveWin.location.href=msg.url;}}",
+  "        else if(msg.type==='live_view_error'){live.textContent='Live View could not start: '+msg.error;}",
+  "        else if(msg.type==='result'){o.textContent=JSON.stringify(msg.result,null,2); if(msg.result&&msg.result.media_urls&&msg.result.media_urls.length)renderLinks(msg.result.media_urls);}",
+  "        else if(msg.type==='error'){o.textContent='Extraction failed: '+msg.error;} }); if(part.done){if(buffer.trim()){try{var last=JSON.parse(buffer);if(last.type==='result'){o.textContent=JSON.stringify(last.result,null,2);if(last.result.media_urls)renderLinks(last.result.media_urls);}}catch(e){}} return;} return pump();});} return pump();})",
+  "    .catch(function(e){o.textContent='Request failed: '+e; if(liveWin&&!liveWin.closed)liveWin.close();})",
   "    .then(function(){b.disabled=false;});",
   "});",
   "</script>",
@@ -501,15 +512,33 @@ export default {
       if (!env.BROWSER) {
         return json({ ok: false, error: "BROWSER binding is missing in wrangler.toml." }, 500);
       }
-      try {
-        const result = await extract(env, target, referer);
-        return json(result, 200);
-      } catch (e) {
-        return json(
-          { ok: false, input_url: target, error: String(e && e.message ? e.message : e).slice(0, 500) },
-          500
-        );
-      }
+      const encoder = new TextEncoder();
+      const bodyStream = new ReadableStream({
+        start(controller) {
+          const send = (message) => controller.enqueue(encoder.encode(JSON.stringify(message) + "\n"));
+          (async () => {
+            try {
+              const result = await extract(env, target, referer, (liveUrl, error) => {
+                if (liveUrl) send({ type: "live_view", url: liveUrl });
+                else if (error) send({ type: "live_view_error", error: error.slice(0, 300) });
+              });
+              send({ type: "result", result });
+            } catch (e) {
+              send({ type: "error", error: String(e && e.message ? e.message : e).slice(0, 500) });
+            } finally {
+              controller.close();
+            }
+          })();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "cache-control": "no-store",
+          "access-control-allow-origin": "*",
+        },
+      });
     }
 
     return json({ ok: false, error: "Not found" }, 404);
