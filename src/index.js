@@ -235,7 +235,7 @@ async function extract(env, targetUrl, referer, onLiveView) {
     // Create a Cloudflare Browser Run Live View URL for this exact Playwright page.
     // The viewer connects to the same remote tab that performs extraction.
     try {
-      const cdp = await context.newCDPSession(page);
+      const cdp = await page.createCDPSession();
       const liveView = await cdp.send("Cloudflare.getLiveView", {
         mode: "tab",
         expiresInMs: 3600000,
